@@ -47,9 +47,14 @@ export function dutyInput(db: Db, s: Pick<StaffRow, 'id' | 'base'>, at: number):
   };
 }
 
+const idleAt = (i: DutyInput, at: number): boolean => i.lastEnd === null || at - i.lastEnd >= REPOSITION_H * 3_600_000;
+
 /** Where the person is at `at`: where they last landed, or home once they have been idle for REPOSITION_H. */
-export const positionOf = (s: Pick<StaffRow, 'base'>, i: DutyInput, at: number): string =>
-  i.lastEnd !== null && at - i.lastEnd < REPOSITION_H * 3_600_000 ? i.lastAt! : s.base;
+export const positionOf = (s: Pick<StaffRow, 'base'>, i: DutyInput, at: number): string => (idleAt(i, at) ? s.base : i.lastAt!);
+
+/** Whether the person can start a leg at its origin. Besides being there, someone idle and based at the other end of the line is positioned there free, so an aircraft stranded at the far end gets a crew. */
+export const canStartLeg = (s: Pick<StaffRow, 'base'>, i: DutyInput, leg: { dep: number; origin: string; dest: string }): boolean =>
+  positionOf(s, i, leg.dep) === leg.origin || (idleAt(i, leg.dep) && s.base === leg.dest);
 
 // ---------------------------------------------------------------- availability
 
@@ -70,11 +75,11 @@ type Crewed = { s: StaffRow; i: DutyInput };
 export type CrewCause = Extract<CancelCause, 'no_crew' | 'duty_limit'>;
 export type CrewPlan = { ok: true; picks: Crewed[] } | { ok: false; cause: CrewCause; family: 'pilot' | 'cabin' };
 
-/** `count` people of `family` for the leg: employed, rated, at the origin and legal. People already in a duty period come first (a crew stays together), then the least loaded. */
+/** `count` people of `family` for the leg: employed, rated, at the origin (or idle at the line's other end: positioned free) and legal. People already in a duty period come first (a crew stays together), then the least loaded. */
 function choose(db: Db, leg: LegCtx, family: 'pilot' | 'cabin', count: number, qual: string | null, rules: RestPolicyRules): CrewPlan {
   if (count === 0) return { ok: true, picks: [] };
   const here = availablePeople(db, leg.companyId, family, leg.dep, leg.arr, qual)
-    .map((s) => ({ s, i: dutyInput(db, s, leg.dep) })).filter((p) => positionOf(p.s, p.i, leg.dep) === leg.origin);
+    .map((s) => ({ s, i: dutyInput(db, s, leg.dep) })).filter((p) => canStartLeg(p.s, p.i, leg));
   const legal = here.filter((p) => dutyViolation(p.i, leg, rules) === null);
   if (legal.length < count) return { ok: false, cause: here.length >= count ? 'duty_limit' : 'no_crew', family };
   legal.sort((x, y) => Number(!continuesDuty(x.i, leg.dep)) - Number(!continuesDuty(y.i, leg.dep)) || x.i.duty7Min - y.i.duty7Min || x.s.id - y.s.id);

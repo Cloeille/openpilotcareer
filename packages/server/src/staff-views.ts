@@ -17,7 +17,7 @@ import { payAt } from './hr.ts';
 import { companyCode } from './lines.ts';
 import { companyDemand, countOf, type Slot } from './staff-needs.ts';
 import { market } from './staff-people.ts';
-import { dutyFacts, dutyInput, policyOf, positionOf, rosterOf, rulesOf, stateOf, type StaffRow } from './staff.ts';
+import { canStartLeg, dutyFacts, dutyInput, policyOf, rosterOf, rulesOf, stateOf, type StaffRow } from './staff.ts';
 
 const FAMILY_LABEL: Record<StaffFamily, string> = { pilot: 'Pilots', cabin: 'Cabin crew', ground: 'Ground staff', admin: 'Administration', maintenance: 'Maintenance', kitchen: 'Kitchen' };
 
@@ -141,7 +141,7 @@ function alertFor(db: Db, s: StaffRow, now: number): StaffDetail['alert'] {
   const i = dutyInput(db, s, now);
   for (const l of legs) {
     if (s.family === 'pilot' && !rated.has(l.icao)) continue;
-    if (positionOf(s, i, l.dep_at) !== l.origin) continue;
+    if (!canStartLeg(s, i, { dep: l.dep_at, origin: l.origin, dest: l.dest })) continue;
     const v = dutyViolation(i, { dep: l.dep_at, arr: l.arr_at }, rules);
     if (v) return { flightNo: `${code} ${l.flight_no}`, overBy: Math.round(v.overBy), rule: v.rule };
   }

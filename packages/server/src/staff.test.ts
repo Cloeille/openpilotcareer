@@ -546,3 +546,59 @@ test('the crew check does not use a hire in notice before the day they start', a
   assert.equal(crewLeg(w.h.db, leg(startsAt + 3_600_000)), null, 'the same people fly it once they have started');
   assert.equal(duty(), need.pilots + need.cabin);
 });
+
+// ---------------------------------------------------------------- stranded aircraft: idle crew is positioned free to the line's other end
+
+async function crewedWorld() {
+  const w = await world();
+  const need = crewNeeded(typeFor(w.h.db, w.cid, 'AT76').seats);
+  const pilots = await hireSome(w, 'pilot', need.pilots + 1), cabin = await hireSome(w, 'cabin', need.cabin);
+  run(w.h.db, 'UPDATE staff SET starts_at = 0'); run(w.h.db, 'UPDATE staff_quals SET valid_from = 0');
+  const now = w.h.clock.t;
+  const back = (dep = now): LegCtx => ({ id: 987_654, companyId: w.cid, flightNo: 1, dep, arr: dep + 2 * 3_600_000, origin: 'LFLL', dest: 'LFPG', icao: 'AT76' });
+  const landed = (id: number, at: number, origin = 'LFPG', dest = 'LFLL') => run(w.h.db,
+    'INSERT INTO staff_duty (staff_id, leg_id, day, flight_no, dep_at, arr_at, origin, dest, duty_start, duty_min, flight_min) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, 120, 90)', id, -id, dayNo(at), at - 7_200_000, at, origin, dest, at - 7_800_000);
+  return { w, need, pilots, cabin, now, back, landed };
+}
+
+test('an aircraft stranded at the far end of its line gets a crew idle at the home base, positioned free, and flies back', async () => {
+  const { w, need, now, back } = await crewedWorld();
+  const ledger = () => get<{ n: number }>(w.h.db, 'SELECT COUNT(*) AS n FROM transactions')!.n, tx0 = ledger();
+  assert.equal(crewLeg(w.h.db, back(now + DAY_MS)), null, 'nobody has flown for 24 h: everyone is at LFPG, and the leg departs LFLL');
+  const booked = all<{ origin: string; dest: string }>(w.h.db, 'SELECT origin, dest FROM staff_duty');
+  assert.equal(booked.length, need.pilots + need.cabin);
+  assert.ok(booked.every((d) => d.origin === 'LFLL' && d.dest === 'LFPG'), 'booked on the leg: they land at the home base');
+  assert.equal(ledger(), tx0, 'positioning costs nothing');
+});
+
+test('a crew that landed at the far end less than 24 h ago stays there and still flies from it; those already on duty come first', async () => {
+  const { w, need, pilots, now, back, landed } = await crewedWorld();
+  const there = pilots.slice(-need.pilots); // the highest ids: the id tie-break alone would not pick them
+  for (const id of there) landed(id, now - 3_600_000);
+  const plan = planCrew(w.h.db, back(now));
+  assert.ok(plan.ok);
+  assert.deepEqual(plan.picks.filter((p) => p.s.family === 'pilot').map((p) => p.s.id).sort(), [...there].sort());
+  const other = pilots[0]!; // idle at LFPG: eligible but behind the crew in duty
+  assert.ok(!plan.picks.some((p) => p.s.id === other));
+});
+
+test('someone landed at LFPG less than 24 h ago is at LFPG, not positioned to the far end', async () => {
+  const { w, now, back, landed } = await crewedWorld();
+  for (const id of all<{ id: number }>(w.h.db, "SELECT id FROM staff WHERE family = 'pilot'").map((r) => r.id)) landed(id, now - 3_600_000, 'LFLL', 'LFPG');
+  assert.deepEqual(planCrew(w.h.db, back(now)), { ok: false, cause: 'no_crew', family: 'pilot' });
+});
+
+test('crew based away from both ends of the line is not positioned to the far end', async () => {
+  const { w, now, back } = await crewedWorld();
+  run(w.h.db, "UPDATE staff SET base = 'LFML'");
+  assert.deepEqual(planCrew(w.h.db, back(now + DAY_MS)), { ok: false, cause: 'no_crew', family: 'pilot' });
+});
+
+test('a positioned crew is still held to the duty limits: the leg is cancelled as duty_limit', async () => {
+  const { w, now, back, landed } = await crewedWorld();
+  for (const id of all<{ id: number }>(w.h.db, "SELECT id FROM staff WHERE family = 'pilot'").map((r) => r.id)) {
+    run(w.h.db, 'INSERT INTO staff_duty (staff_id, leg_id, day, flight_no, dep_at, arr_at, origin, dest, duty_start, duty_min, flight_min) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, 300, ?)', id, -id, dayNo(now) - 3, now - 3 * DAY_MS, now - 3 * DAY_MS + 3_600_000, 'LFPG', 'LFPG', now - 3 * DAY_MS, FLIGHT_MAX_28D_MIN);
+  }
+  void landed;
+  assert.deepEqual(planCrew(w.h.db, back(now + DAY_MS)), { ok: false, cause: 'duty_limit', family: 'pilot' });
+});
